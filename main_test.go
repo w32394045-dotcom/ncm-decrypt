@@ -1,16 +1,20 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/aes"
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -625,6 +629,338 @@ func TestHTTPIntegration(t *testing.T) {
 	_, v = do("GET", "/api/list", "")
 	if len(asList(v)) != 0 {
 		t.Fatalf("list after clean: %v", v)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Combination tests: sequences of operations that are each fine in isolation
+// but must stay correct when chained (upload→decrypt→clean→re-upload,
+// concurrent uploads of the same name, SSE isolation between users, etc.)
+// ---------------------------------------------------------------------------
+
+func startServerMode(t *testing.T) (*server, *httptest.Server, string, string) {
+	t.Helper()
+	dir := t.TempDir()
+	// Deliberately include a "users" segment in the server dir: the old
+	// path-derived username extraction would mis-identify users here.
+	serverDir := filepath.Join(dir, "users", "ncm-server")
+	s := newServer("", "", 2, 0, "127.0.0.1", MODE_SERVER, serverDir)
+	s.pool.start()
+	t.Cleanup(s.pool.stop)
+	ts := httptest.NewServer(buildMux(s))
+	t.Cleanup(ts.Close)
+	return s, ts, serverDir, dir
+}
+
+func apiDo(t *testing.T, ts *httptest.Server, method, path, body, token string) (int, interface{}) {
+	t.Helper()
+	var rd *bytes.Reader
+	if body != "" {
+		rd = bytes.NewReader([]byte(body))
+	} else {
+		rd = bytes.NewReader(nil)
+	}
+	req, err := http.NewRequest(method, ts.URL+path, rd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var m interface{}
+	json.NewDecoder(resp.Body).Decode(&m)
+	return resp.StatusCode, m
+}
+
+func registerAndLogin(t *testing.T, ts *httptest.Server, user, pass string) string {
+	t.Helper()
+	body, _ := json.Marshal(map[string]string{"username": user, "password": pass})
+	code, v := apiDo(t, ts, "POST", "/api/register", string(body), "")
+	if code != 200 {
+		t.Fatalf("register %s: %d %v", user, code, v)
+	}
+	code, v = apiDo(t, ts, "POST", "/api/login", string(body), "")
+	m := v.(map[string]interface{})
+	if code != 200 || m["token"] == nil {
+		t.Fatalf("login %s: %d %v", user, code, v)
+	}
+	return m["token"].(string)
+}
+
+// multipartUpload uploads content as multipart/form-data (the format the
+// server's /api/upload expects).
+func multipartUpload(t *testing.T, ts *httptest.Server, token, filename string, content []byte) map[string]interface{} {
+	t.Helper()
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	fw, err := w.CreateFormFile("files", filename)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fw.Write(content); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+	req, err := http.NewRequest("POST", ts.URL+"/api/upload", &buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", w.FormDataContentType())
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var m map[string]interface{}
+	json.NewDecoder(resp.Body).Decode(&m)
+	return m
+}
+
+// TestUploadDecryptCleanCycle chains upload → decrypt → clean → re-upload →
+// decrypt and checks the DB/hash-cache state stays consistent throughout.
+func TestUploadDecryptCleanCycle(t *testing.T) {
+	_, ts, serverDir, _ := startServerMode(t)
+	tok := registerAndLogin(t, ts, "cycle", "pass1234")
+
+	audio := fakeMP3Audio(20_000)
+	ncm := buildNCM(t, []byte("cycle-key-12345678"), audio,
+		`{"musicName":"Cycle Song","artist":[["Cycle Artist",1]],"format":"mp3"}`, nil)
+
+	// upload
+	up := multipartUpload(t, ts, tok, "cycle.ncm", ncm)
+	if int(up["count"].(float64)) != 1 {
+		t.Fatalf("upload: %v", up)
+	}
+
+	// decrypt → wait decrypted → clean
+	code, v := apiDo(t, ts, "POST", "/api/decrypt", `{"files":["cycle.ncm"]}`, tok)
+	if code != 200 || int(v.(map[string]interface{})["count"].(float64)) != 1 {
+		t.Fatalf("decrypt: %d %v", code, v)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		_, v = apiDo(t, ts, "GET", "/api/list", "", tok)
+		if len(v.([]interface{})) == 1 && v.([]interface{})[0].(map[string]interface{})["decrypted"] == true {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	code, v = apiDo(t, ts, "POST", "/api/clean", `{"files":["cycle.ncm"]}`, tok)
+	if code != 200 || int(v.(map[string]interface{})["deleted"].(float64)) != 1 {
+		t.Fatalf("clean: %d %v", code, v)
+	}
+	// DB must be empty after clean
+	db := loadDecryptDB(filepath.Join(serverDir, "users", "cycle", "output"))
+	if len(db) != 0 {
+		t.Fatalf("DB not empty after clean: %d entries", len(db))
+	}
+
+	// re-upload the same content → must be treated as new (not "exists")
+	up = multipartUpload(t, ts, tok, "cycle.ncm", ncm)
+	if int(up["count"].(float64)) != 1 {
+		t.Fatalf("re-upload should succeed after clean: %v", up)
+	}
+	// and decrypt works again
+	code, v = apiDo(t, ts, "POST", "/api/decrypt", `{"files":["cycle.ncm"]}`, tok)
+	if code != 200 || int(v.(map[string]interface{})["count"].(float64)) != 1 {
+		t.Fatalf("re-decrypt: %d %v", code, v)
+	}
+}
+
+// TestConcurrentSameNameUpload races two uploads of the same filename and
+// verifies the surviving file is never a byte-interleaved corruption.
+func TestConcurrentSameNameUpload(t *testing.T) {
+	s, ts, serverDir, _ := startServerMode(t)
+	_ = s
+	tok := registerAndLogin(t, ts, "racer", "pass1234")
+
+	contentA := bytes.Repeat([]byte{0x41}, 100_000) // "AAAA..."
+	contentB := bytes.Repeat([]byte{0x42}, 100_000) // "BBBB..."
+	upload := func(content []byte) map[string]interface{} {
+		return multipartUpload(t, ts, tok, "race.ncm", content)
+	}
+	var wg sync.WaitGroup
+	results := make([]map[string]interface{}, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if i == 0 {
+				results[i] = upload(contentA)
+			} else {
+				results[i] = upload(contentB)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	// One must win ("uploaded"), the other reports "exists".
+	actions := map[string]int{}
+	for _, r := range results {
+		files, ok := r["files"].([]interface{})
+		if !ok {
+			t.Fatalf("upload response missing files: %v", r)
+		}
+		for _, f := range files {
+			actions[f.(map[string]interface{})["action"].(string)]++
+		}
+	}
+	if actions["uploaded"] != 1 || actions["exists"] != 1 {
+		t.Fatalf("expected 1 uploaded + 1 exists, got %v", actions)
+	}
+	// The surviving file must be exactly one of the two payloads.
+	got, err := os.ReadFile(filepath.Join(serverDir, "users", "racer", "data", "race.ncm"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, contentA) && !bytes.Equal(got, contentB) {
+		t.Fatalf("file corrupted by concurrent upload: %d bytes, neither payload", len(got))
+	}
+}
+
+// TestSSEIsolationBetweenUsers verifies decrypt progress events only reach the
+// owning user, even when the server dir path contains a "users" segment.
+func TestSSEIsolationBetweenUsers(t *testing.T) {
+	_, ts, serverDir, _ := startServerMode(t)
+	tokA := registerAndLogin(t, ts, "alice", "pass1234")
+	tokB := registerAndLogin(t, ts, "bob", "pass1234")
+
+	// subscribe both users to /api/events
+	sub := func(token string) (io.ReadCloser, chan string) {
+		req, _ := http.NewRequest("GET", ts.URL+"/api/events", nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if resp.StatusCode != 200 {
+			t.Fatalf("events status: %d", resp.StatusCode)
+		}
+		events := make(chan string, 32)
+		go func() {
+			sc := bufio.NewReader(resp.Body)
+			var lines []string
+			for {
+				line, err := sc.ReadString('\n')
+				if err != nil {
+					close(events)
+					return
+				}
+				if strings.HasPrefix(line, "event: ") {
+					lines = []string{}
+				} else if strings.HasPrefix(line, "data: ") {
+					lines = append(lines, strings.TrimPrefix(line, "data: "))
+				} else if line == "\n" && len(lines) > 0 {
+					events <- strings.Join(lines, "\n")
+					lines = nil
+				}
+			}
+		}()
+		return resp.Body, events
+	}
+	bodyA, evA := sub(tokA)
+	defer bodyA.Close()
+	bodyB, evB := sub(tokB)
+	defer bodyB.Close()
+
+	// alice uploads + decrypts
+	audio := fakeMP3Audio(10_000)
+	ncm := buildNCM(t, []byte("sse-key-123456789"), audio,
+		`{"musicName":"SSE Song","artist":[["SSE Artist",1]],"format":"mp3"}`, nil)
+	up := multipartUpload(t, ts, tokA, "sse.ncm", ncm)
+	if int(up["count"].(float64)) != 1 {
+		t.Fatalf("upload: %v", up)
+	}
+	code, v := apiDo(t, ts, "POST", "/api/decrypt", `{"files":["sse.ncm"]}`, tokA)
+	if code != 200 || int(v.(map[string]interface{})["count"].(float64)) != 1 {
+		t.Fatalf("decrypt: %d %v", code, v)
+	}
+
+	// alice must eventually see the complete event (earlier events are
+	// progress updates); bob must never see any of them.
+	completeAt := time.Now().Add(10 * time.Second)
+	sawComplete := false
+	for time.Now().Before(completeAt) {
+		select {
+		case ev := <-evA:
+			if strings.Contains(ev, `"state":"complete"`) {
+				sawComplete = true
+			}
+		case ev := <-evB:
+			t.Fatalf("bob received alice's event: %s", ev)
+		case <-time.After(100 * time.Millisecond):
+		}
+		if sawComplete {
+			break
+		}
+	}
+	if !sawComplete {
+		t.Fatal("alice never received the complete event")
+	}
+
+	// output must exist in alice's sandbox
+	outName := "SSE Artist - SSE Song.mp3"
+	if _, err := os.Stat(filepath.Join(serverDir, "users", "alice", "output", outName)); err != nil {
+		t.Fatalf("alice output missing: %v", err)
+	}
+}
+
+// TestUploadThenRenameThenDelete chains mkdir → mv → rm in the sandbox.
+func TestUploadThenRenameThenDelete(t *testing.T) {
+	_, ts, serverDir, _ := startServerMode(t)
+	tok := registerAndLogin(t, ts, "mover", "pass1234")
+
+	ncm := buildNCM(t, []byte("mv-key-1234567890"), fakeMP3Audio(5000),
+		`{"musicName":"M","artist":[["A",1]],"format":"mp3"}`, nil)
+	up := multipartUpload(t, ts, tok, "mv.ncm", ncm)
+	if int(up["count"].(float64)) != 1 {
+		t.Fatalf("upload: %v", up)
+	}
+
+	// mkdir /data/sub
+	code, v := apiDo(t, ts, "POST", "/api/mkdir", `{"path":"/data/sub"}`, tok)
+	if code != 200 {
+		t.Fatalf("mkdir: %d %v", code, v)
+	}
+	// mv /data/mv.ncm → /data/sub/mv.ncm
+	code, v = apiDo(t, ts, "POST", "/api/mv", `{"from":"/data/mv.ncm","to":"/data/sub/mv.ncm"}`, tok)
+	if code != 200 {
+		t.Fatalf("mv: %d %v", code, v)
+	}
+	if _, err := os.Stat(filepath.Join(serverDir, "users", "mover", "data", "sub", "mv.ncm")); err != nil {
+		t.Fatalf("moved file missing: %v", err)
+	}
+	// ls /data/sub shows it
+	code, v = apiDo(t, ts, "GET", "/api/ls?path=/data/sub", "", tok)
+	if code != 200 || len(v.(map[string]interface{})["items"].([]interface{})) != 1 {
+		t.Fatalf("ls after mv: %d %v", code, v)
+	}
+	// rm the directory recursively
+	code, v = apiDo(t, ts, "POST", "/api/rm", `{"path":"/data/sub","recursive":true}`, tok)
+	if code != 200 {
+		t.Fatalf("rm: %d %v", code, v)
+	}
+	if _, err := os.Stat(filepath.Join(serverDir, "users", "mover", "data", "sub")); !os.IsNotExist(err) {
+		t.Fatal("sub dir should be gone")
+	}
+	// mv a non-existent file → clean error, not a crash
+	code, v = apiDo(t, ts, "POST", "/api/mv", `{"from":"/data/nope.ncm","to":"/data/sub/x.ncm"}`, tok)
+	if code != 200 {
+		t.Fatalf("mv missing should still be handled: %d", code)
+	}
+	if m := v.(map[string]interface{}); m["error"] == nil {
+		t.Fatalf("expected error for missing source: %v", v)
 	}
 }
 

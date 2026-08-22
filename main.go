@@ -1155,7 +1155,10 @@ func decryptFile(inputPath, outputDir, reusePath string, progress func(done, tot
 	if _, err := os.Stat(outputPath); err == nil && outputPath != reusePath {
 		// Name collision with an unrelated file: pick a unique name instead of
 		// silently overwriting (e.g. two songs with identical metadata).
-		outputPath = uniqueOutputPath(outputDir, base, ext)
+		outputPath, err = uniqueOutputPath(outputDir, base, ext)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	if err := os.MkdirAll(outputDir, 0755); err != nil {
@@ -1235,12 +1238,15 @@ func decryptFile(inputPath, outputDir, reusePath string, progress func(done, tot
 }
 
 // uniqueOutputPath returns outputDir/base (1).ext, (2).ext, ... — the first
-// name that does not exist yet.
-func uniqueOutputPath(outputDir, base, ext string) string {
+// name that does not exist. An error is returned if the directory cannot be
+// inspected (permissions, I/O), so callers never loop forever.
+func uniqueOutputPath(outputDir, base, ext string) (string, error) {
 	for i := 1; ; i++ {
 		alt := filepath.Join(outputDir, fmt.Sprintf("%s (%d)%s", base, i, ext))
 		if _, err := os.Stat(alt); os.IsNotExist(err) {
-			return alt
+			return alt, nil
+		} else if err != nil {
+			return "", fmt.Errorf("output name check: %w", err)
 		}
 	}
 }
@@ -1795,17 +1801,6 @@ func hashPassword(password, salt string) string {
 	return "pbkdf2$210000$" + hex.EncodeToString(dk)
 }
 
-// extractUsernameFromPath extracts the username from a sandbox path like .../users/{username}/output
-func extractUsernameFromPath(path string) string {
-	parts := strings.Split(filepath.Clean(path), string(filepath.Separator))
-	for i, p := range parts {
-		if p == "users" && i+1 < len(parts) {
-			return parts[i+1]
-		}
-	}
-	return ""
-}
-
 // ============================================================
 // #10  Worker Pool
 // ============================================================
@@ -1879,9 +1874,10 @@ func (wp *workerPool) setOutput(d string) {
 }
 
 // enqueue adds a file to the queue. hash may be passed in to avoid re-hashing
-// (it is computed on demand when empty). Returns the task ID, or the ID of an
-// identical task that is already queued (dedup by content hash).
-func (wp *workerPool) enqueue(filePath string, isUpload bool, dbDir string, hash string) (string, error) {
+// (it is computed on demand when empty). username is the authenticated user
+// owning the task ("" in local mode); it is used to isolate SSE progress.
+// Returns the task ID, or the ID of an identical task already queued.
+func (wp *workerPool) enqueue(filePath string, isUpload bool, dbDir string, hash string, username string) (string, error) {
 	var err error
 	if hash == "" {
 		hash, err = fileSHA256(filePath)
@@ -1911,7 +1907,7 @@ func (wp *workerPool) enqueue(filePath string, isUpload bool, dbDir string, hash
 		IsUpload:      isUpload,
 		DBDir:         dbDir,
 		TaskOutputDir: dbDir, // default same as DB dir
-		Username:      extractUsernameFromPath(dbDir),
+		Username:      username,
 	}
 	wp.tasks[id] = t
 	wp.taskHash[hash] = id
@@ -2403,7 +2399,7 @@ func (s *server) handleDecrypt(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	dataDir, outDir, _, err := s.resolveDirs(r)
+	dataDir, outDir, username, err := s.resolveDirs(r)
 	if err != nil {
 		http.Error(w, `{"error":"unauthorized"}`, 401)
 		return
@@ -2428,7 +2424,7 @@ func (s *server) handleDecrypt(w http.ResponseWriter, r *http.Request) {
 			skipped = append(skipped, name)
 			continue
 		}
-		id, err := s.pool.enqueue(path, false, outDir, hash)
+		id, err := s.pool.enqueue(path, false, outDir, hash, username)
 		if err != nil {
 			continue
 		}
@@ -2702,28 +2698,24 @@ func (s *server) handleUpload(w http.ResponseWriter, r *http.Request) {
 		}
 		targetPath := filepath.Join(dataDir, name)
 
-		// Check if file with same name already exists
-		exists := false
-		if _, err := os.Stat(targetPath); err == nil {
-			exists = true
-		}
-
-		if exists {
-			results = append(results, map[string]string{
-				"name":   name,
-				"action": "exists",
-			})
-			continue
-		}
-
-		// New file — write to data dir
+		// Write to data dir. O_EXCL makes the create atomic: concurrent
+		// uploads of the same name race for the exclusive flag and the loser
+		// is reported as "exists" instead of interleaving bytes into a
+		// corrupted file (the pre-check below is only for the common case).
 		src, err := fh.Open()
 		if err != nil {
 			continue
 		}
-		dst, err := os.Create(targetPath)
+		dst, err := os.OpenFile(targetPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
 		if err != nil {
 			src.Close()
+			if os.IsExist(err) {
+				results = append(results, map[string]string{
+					"name":   name,
+					"action": "exists",
+				})
+				continue
+			}
 			continue
 		}
 		_, err = io.Copy(dst, src)
@@ -2934,12 +2926,9 @@ func (s *server) handleResolve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Look up the source from DB
-	var entry decryptEntry
-	var found bool
-	updateDecryptDB(outDir, func(db map[string]decryptEntry) {
-		entry, found = db[req.Hash]
-	})
+	// Look up the source from DB (read-only)
+	db := loadDecryptDB(outDir)
+	entry, found := db[req.Hash]
 	if !found || entry.SourceFile == "" {
 		json.NewEncoder(w).Encode(map[string]string{"error": "source not found in DB"})
 		return

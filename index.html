@@ -1035,6 +1035,9 @@ function startDecrypt(){
       // The server skips already-decrypted files, so only data.count tasks
       // will produce events. Track that as the expected total.
       progressMap['_expected_'] = data.count || 0;
+      if (data.skipped && data.skipped.length > 0) {
+        showToast(__('skipped_already', '{n} files already decrypted, skipped').replace('{n}', data.skipped.length));
+      }
       if (progressMap['_expected_'] === 0) finishDecrypt(btn);
     })
     .catch(function(e){ finishDecrypt(btn); showToast(__('decrypt_start_failed', 'Failed to start decryption')); });
@@ -1175,8 +1178,14 @@ function uploadFiles(files){
   api("/api/upload",{method:"POST",body:formData})
   .then(function(r){return r.json()}).then(function(data){
     if(data.files&&data.files.length>0){
-      for(var i=0;i<data.files.length;i++) selected.add(data.files[i].name);
-      showToast(__('upload_success', 'Files added'));
+      var added = 0, exists = 0;
+      for(var i=0;i<data.files.length;i++){
+        if(data.files[i].action === 'uploaded'){ added++; selected.add(data.files[i].name); }
+        else if(data.files[i].action === 'exists'){ exists++; }
+      }
+      var msg = added > 0 ? __('upload_success', 'Files added') : __('upload_failed', 'Upload failed');
+      if (exists > 0) msg += ' (' + __('exists_skipped', '{n} already exist').replace('{n}', exists) + ')';
+      showToast(msg);
       refreshAll();
     } else { showToast(__('upload_failed', 'Upload failed')); }
   }).catch(function(){showToast(__('upload_failed', 'Upload failed'))});

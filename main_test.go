@@ -5,10 +5,14 @@ import (
 	"crypto/aes"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // ---------------------------------------------------------------------------
@@ -415,6 +419,212 @@ func TestDetectFormat(t *testing.T) {
 		if got := detectFormat(c.data); got != c.want {
 			t.Errorf("detectFormat(%x) = %q, want %q", c.data, got, c.want)
 		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// secureJoin (symlink hardening)
+// ---------------------------------------------------------------------------
+
+func TestSecureJoin(t *testing.T) {
+	dir := t.TempDir()
+	outside := filepath.Join(dir, "outside")
+	if err := os.WriteFile(outside, []byte("secret"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	sandbox := filepath.Join(dir, "sandbox")
+	if err := os.MkdirAll(filepath.Join(sandbox, "data"), 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Normal paths still work.
+	p, err := secureJoin(sandbox, "data/song.ncm")
+	if err != nil || p != filepath.Join(sandbox, "data", "song.ncm") {
+		t.Fatalf("secureJoin normal: %v %v", p, err)
+	}
+	// Non-existing target (mkdir/rename): resolves the existing ancestor.
+	p, err = secureJoin(sandbox, "data/newdir")
+	if err != nil || p != filepath.Join(sandbox, "data", "newdir") {
+		t.Fatalf("secureJoin mkdir target: %v %v", p, err)
+	}
+
+	// Symlink pointing outside the sandbox must be rejected.
+	link := filepath.Join(sandbox, "escape")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skipf("cannot create symlinks on this platform: %v", err)
+	}
+	if _, err := secureJoin(sandbox, "escape"); err == nil {
+		t.Fatal("secureJoin allowed a symlink escaping the sandbox")
+	}
+	if _, err := secureJoin(sandbox, "escape/sub"); err == nil {
+		t.Fatal("secureJoin allowed traversal through an escaping symlink")
+	}
+	// A symlink that stays inside the sandbox is fine.
+	inside := filepath.Join(sandbox, "data", "inside")
+	if err := os.Symlink(filepath.Join(sandbox, "data"), inside); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := secureJoin(sandbox, "data/inside/song.ncm"); err != nil {
+		t.Fatalf("secureJoin rejected an inside symlink: %v", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Full HTTP API integration (httptest, runs on every platform)
+// ---------------------------------------------------------------------------
+
+func TestHTTPIntegration(t *testing.T) {
+	dir := t.TempDir()
+	dataDir := filepath.Join(dir, "data")
+	outDir := filepath.Join(dir, "out")
+	if err := os.MkdirAll(dataDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(outDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	s := newServer(dataDir, outDir, 2, 0, "127.0.0.1", MODE_LOCAL, "")
+	s.pool.start()
+	defer s.pool.stop()
+
+	ts := httptest.NewServer(buildMux(s))
+	defer ts.Close()
+
+	audio := fakeMP3Audio(50_000)
+	metaJSON := `{"musicName":"HTTP Song","artist":[["HTTP Artist",1]],"album":"HTTP Album","format":"mp3"}`
+	ncm := buildNCM(t, []byte("0123456789abcdef"), audio, metaJSON, nil)
+	if err := os.WriteFile(filepath.Join(dataDir, "http.ncm"), ncm, 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	do := func(method, path, body string) (int, interface{}) {
+		t.Helper()
+		var rd *bytes.Reader
+		if body != "" {
+			rd = bytes.NewReader([]byte(body))
+		} else {
+			rd = bytes.NewReader(nil)
+		}
+		req, err := http.NewRequest(method, ts.URL+path, rd)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var m interface{}
+		json.NewDecoder(resp.Body).Decode(&m)
+		return resp.StatusCode, m
+	}
+	asMap := func(v interface{}) map[string]interface{} {
+		t.Helper()
+		m, ok := v.(map[string]interface{})
+		if !ok {
+			t.Fatalf("expected JSON object, got %#v", v)
+		}
+		return m
+	}
+	asList := func(v interface{}) []interface{} {
+		t.Helper()
+		l, ok := v.([]interface{})
+		if !ok {
+			t.Fatalf("expected JSON array, got %#v", v)
+		}
+		return l
+	}
+
+	// info
+	code, v := do("GET", "/api/info", "")
+	m := asMap(v)
+	if code != 200 || int(m["mode"].(float64)) != MODE_LOCAL {
+		t.Fatalf("info: %d %v", code, m)
+	}
+
+	// list: one file, not decrypted
+	_, v = do("GET", "/api/list", "")
+	files := asList(v)
+	if len(files) != 1 {
+		t.Fatalf("list: %v", files)
+	}
+	f0 := files[0].(map[string]interface{})
+	if f0["name"] != "http.ncm" || f0["decrypted"] != false {
+		t.Fatalf("list entry: %v", f0)
+	}
+
+	// decrypt
+	code, v = do("POST", "/api/decrypt", `{"files":["http.ncm"]}`)
+	m = asMap(v)
+	if code != 200 || int(m["count"].(float64)) != 1 {
+		t.Fatalf("decrypt: %d %v", code, m)
+	}
+
+	// poll until decrypted (worker runs async)
+	deadline := time.Now().Add(10 * time.Second)
+	decrypted := false
+	for time.Now().Before(deadline) {
+		_, v = do("GET", "/api/list", "")
+		files = asList(v)
+		if len(files) == 1 && files[0].(map[string]interface{})["decrypted"] == true {
+			decrypted = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !decrypted {
+		t.Fatal("file never became decrypted")
+	}
+
+	// outputs: the metadata-based name
+	_, v = do("GET", "/api/outputs", "")
+	outs := asList(v)
+	if len(outs) != 1 {
+		t.Fatalf("outputs: %v", outs)
+	}
+	outName := outs[0].(map[string]interface{})["name"].(string)
+	if outName != "HTTP Artist - HTTP Song.mp3" {
+		t.Fatalf("output name: %q", outName)
+	}
+
+	// output bytes: ID3v2 header + original audio intact
+	got, err := os.ReadFile(filepath.Join(outDir, outName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := int(got[6])<<21 | int(got[7])<<14 | int(got[8])<<7 | int(got[9])
+	if !bytes.Equal(got[10+size:], audio) {
+		t.Fatal("HTTP-decrypted audio mismatch")
+	}
+
+	// decrypt again: skipped (count 0, skipped list populated)
+	_, v = do("POST", "/api/decrypt", `{"files":["http.ncm"]}`)
+	m = asMap(v)
+	if int(m["count"].(float64)) != 0 {
+		t.Fatalf("second decrypt should skip: %v", m)
+	}
+	if sk, ok := m["skipped"].([]interface{}); !ok || len(sk) != 1 {
+		t.Fatalf("expected skipped list: %v", m)
+	}
+
+	// clean: source deleted (DB-based check with metadata-named output)
+	code, v = do("POST", "/api/clean", `{"files":["http.ncm"]}`)
+	m = asMap(v)
+	if code != 200 || int(m["deleted"].(float64)) != 1 {
+		t.Fatalf("clean: %d %v", code, m)
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "http.ncm")); !os.IsNotExist(err) {
+		t.Fatal("source file should be gone after clean")
+	}
+
+	// list: now empty
+	_, v = do("GET", "/api/list", "")
+	if len(asList(v)) != 0 {
+		t.Fatalf("list after clean: %v", v)
 	}
 }
 

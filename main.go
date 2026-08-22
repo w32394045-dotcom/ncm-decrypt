@@ -144,6 +144,54 @@ func safeJoin(baseDir, userPath string) (string, error) {
 	return joined, nil
 }
 
+// secureJoin is safeJoin plus symlink resolution. It returns the real
+// (symlink-resolved) location of userPath and verifies it still stays inside
+// baseDir. This blocks sandbox escapes where a symlink inside the sandbox
+// points outside it (e.g. one user linking into another user's directory).
+// For paths that do not exist yet (mkdir/rename targets), the deepest existing
+// ancestor is resolved and the remainder is re-appended.
+func secureJoin(baseDir, userPath string) (string, error) {
+	joined, err := safeJoin(baseDir, userPath)
+	if err != nil {
+		return "", err
+	}
+	realBase, err := filepath.EvalSymlinks(baseDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve base: %w", err)
+	}
+
+	// Walk up from joined to the deepest existing ancestor, resolving symlinks
+	// there, then re-append the non-existing tail.
+	real := joined
+	tail := ""
+	for {
+		r, err := filepath.EvalSymlinks(real)
+		if err == nil {
+			if tail != "" {
+				real = filepath.Join(r, tail)
+			} else {
+				real = r
+			}
+			break
+		}
+		if !os.IsNotExist(err) {
+			return "", errors.New("path resolution failed")
+		}
+		tail = filepath.Join(filepath.Base(real), tail)
+		parent := filepath.Dir(real)
+		if parent == real {
+			return "", errors.New("path resolution failed")
+		}
+		real = parent
+	}
+
+	real = filepath.Clean(real)
+	if real != realBase && !strings.HasPrefix(real, realBase+string(filepath.Separator)) {
+		return "", errors.New("path escapes sandbox via symlink")
+	}
+	return real, nil
+}
+
 // validateUsername ensures usernames contain only safe characters (no path separators, no special chars).
 func validateUsername(name string) error {
 	if len(name) < 3 || len(name) > 32 {
@@ -233,6 +281,7 @@ var translations = map[string]localeMap{
 		"logout_success":       "Logged out",
 		"upload_success":       "Files added",
 		"upload_failed":        "Upload failed",
+		"exists_skipped":       "{n} already exist",
 		"delete_success":       "Deleted",
 		"delete_failed":        "Delete failed",
 		"mkdir_success":        "Folder created",
@@ -241,6 +290,7 @@ var translations = map[string]localeMap{
 		"rename_failed":        "Rename failed",
 		"load_failed":          "Failed to load file list",
 		"decrypt_start_failed": "Failed to start decryption",
+		"skipped_already":      "{n} files already decrypted, skipped",
 		"confirm_red_decrypt":  "Selected files include already decrypted files. Re-decrypt all?",
 		"only_decrypt_new":     "OK = re-decrypt all, Cancel = only new files",
 		"path_updated":         "Directory updated",
@@ -309,6 +359,7 @@ var translations = map[string]localeMap{
 		"logout_success":       "已退出",
 		"upload_success":       "文件已添加",
 		"upload_failed":        "上传失败",
+		"exists_skipped":       "{n} 个已存在",
 		"delete_success":       "已删除",
 		"delete_failed":        "删除失败",
 		"mkdir_success":        "文件夹已创建",
@@ -317,6 +368,7 @@ var translations = map[string]localeMap{
 		"rename_failed":        "重命名失败",
 		"load_failed":          "加载文件列表失败",
 		"decrypt_start_failed": "启动解密失败",
+		"skipped_already":      "已跳过 {n} 个已解密文件",
 		"confirm_red_decrypt":  "已选文件中包含已解密过的文件",
 		"only_decrypt_new":     "确定=全部重新解密，取消=只解密新文件",
 		"path_updated":         "目录已更新",
@@ -385,6 +437,7 @@ var translations = map[string]localeMap{
 		"logout_success":       "已登出",
 		"upload_success":       "檔案已添加",
 		"upload_failed":        "上傳失敗",
+		"exists_skipped":       "{n} 個已存在",
 		"delete_success":       "已刪除",
 		"delete_failed":        "刪除失敗",
 		"mkdir_success":        "資料夾已建立",
@@ -393,6 +446,7 @@ var translations = map[string]localeMap{
 		"rename_failed":        "重新命名失敗",
 		"load_failed":          "載入檔案列表失敗",
 		"decrypt_start_failed": "啟動解密失敗",
+		"skipped_already":      "已跳過 {n} 個已解密檔案",
 		"confirm_red_decrypt":  "已選檔案中包含已解密過的檔案",
 		"only_decrypt_new":     "確定=全部重新解密，取消=只解密新檔案",
 		"path_updated":         "目錄已更新",
@@ -461,6 +515,7 @@ var translations = map[string]localeMap{
 		"logout_success":       "로그아웃되었습니다",
 		"upload_success":       "파일이 추가되었습니다",
 		"upload_failed":        "업로드 실패",
+		"exists_skipped":       "{n}개 이미 존재",
 		"delete_success":       "삭제되었습니다",
 		"delete_failed":        "삭제 실패",
 		"mkdir_success":        "폴더가 생성되었습니다",
@@ -469,6 +524,7 @@ var translations = map[string]localeMap{
 		"rename_failed":        "이름 변경 실패",
 		"load_failed":          "파일 목록을 불러오지 못했습니다",
 		"decrypt_start_failed": "복호화를 시작하지 못했습니다",
+		"skipped_already":      "이미 복호화된 파일 {n}개를 건너뛰었습니다",
 		"confirm_red_decrypt":  "선택한 파일에 이미 복호화된 파일이 포함되어 있습니다",
 		"only_decrypt_new":     "확인=전체 재복호화, 취소=새 파일만",
 		"path_updated":         "디렉토리가 업데이트되었습니다",
@@ -537,6 +593,7 @@ var translations = map[string]localeMap{
 		"logout_success":       "ログアウトしました",
 		"upload_success":       "ファイルが追加されました",
 		"upload_failed":        "アップロード失敗",
+		"exists_skipped":       "{n} 個は既に存在",
 		"delete_success":       "削除しました",
 		"delete_failed":        "削除失敗",
 		"mkdir_success":        "フォルダを作成しました",
@@ -545,6 +602,7 @@ var translations = map[string]localeMap{
 		"rename_failed":        "名前変更失敗",
 		"load_failed":          "ファイル一覧の読み込みに失敗しました",
 		"decrypt_start_failed": "復号の開始に失敗しました",
+		"skipped_already":      "復号済みの {n} ファイルをスキップしました",
 		"confirm_red_decrypt":  "選択したファイルに復号済みのものが含まれています",
 		"only_decrypt_new":     "OK=すべて再復号、キャンセル=新規のみ",
 		"path_updated":         "ディレクトリを更新しました",
@@ -1493,13 +1551,51 @@ type decryptEntry struct {
 
 const dbFileName = ".decrypted.json"
 
-func loadDecryptDB(dir string) map[string]decryptEntry {
+type dbCacheEntry struct {
+	db    map[string]decryptEntry
+	mtime int64
+}
+
+var (
+	dbCacheMu sync.Mutex
+	dbCache   = make(map[string]dbCacheEntry)
+)
+
+// readDecryptDBFile loads the DB file directly, bypassing the cache. Used by
+// writers so in-flight mutations are never visible through the cache.
+func readDecryptDBFile(path string) map[string]decryptEntry {
 	db := make(map[string]decryptEntry)
-	data, err := os.ReadFile(filepath.Join(dir, dbFileName))
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return db
 	}
 	json.Unmarshal(data, &db) // ignore corrupted DB
+	return db
+}
+
+// loadDecryptDB returns the DB for dir, cached by file mtime so repeated
+// /api/list refreshes don't re-read the JSON from disk. Callers must treat
+// the result as read-only (use updateDecryptDB for writes).
+func loadDecryptDB(dir string) map[string]decryptEntry {
+	path := filepath.Join(dir, dbFileName)
+	fi, err := os.Stat(path)
+	if err != nil {
+		return make(map[string]decryptEntry)
+	}
+	mtime := fi.ModTime().UnixNano()
+
+	dbCacheMu.Lock()
+	if e, ok := dbCache[path]; ok && e.mtime == mtime {
+		m := e.db
+		dbCacheMu.Unlock()
+		return m
+	}
+	dbCacheMu.Unlock()
+
+	db := readDecryptDBFile(path)
+	dbCacheMu.Lock()
+	dbCache[path] = dbCacheEntry{db: db, mtime: mtime}
+	dbCacheMu.Unlock()
 	return db
 }
 
@@ -1514,7 +1610,7 @@ func saveDecryptDB(dir string, db map[string]decryptEntry) {
 func updateDecryptDB(dir string, fn func(db map[string]decryptEntry)) {
 	dbMu.Lock()
 	defer dbMu.Unlock()
-	db := loadDecryptDB(dir)
+	db := readDecryptDBFile(filepath.Join(dir, dbFileName))
 	fn(db)
 	saveDecryptDB(dir, db)
 }
@@ -1747,16 +1843,20 @@ type workerPool struct {
 	hub     *sseHub
 	wg      sync.WaitGroup
 	stopCh  chan struct{}
+
+	// taskHash indexes queued/running tasks by content hash for O(1) dedup.
+	taskHash map[string]string
 }
 
 func newWorkerPool(workers int, output string, hub *sseHub) *workerPool {
 	return &workerPool{
-		tasks:   make(map[string]*decryptTask),
-		queue:   make(chan string, 1000),
-		workers: workers,
-		output:  output,
-		hub:     hub,
-		stopCh:  make(chan struct{}),
+		tasks:    make(map[string]*decryptTask),
+		taskHash: make(map[string]string),
+		queue:    make(chan string, 1000),
+		workers:  workers,
+		output:   output,
+		hub:      hub,
+		stopCh:   make(chan struct{}),
 	}
 }
 
@@ -1796,12 +1896,10 @@ func (wp *workerPool) enqueue(filePath string, isUpload bool, dbDir string, hash
 	}
 
 	wp.mu.Lock()
-	// Dedup by hash
-	for _, t := range wp.tasks {
-		if t.Hash == hash {
-			wp.mu.Unlock()
-			return t.ID, nil // already queued
-		}
+	// Dedup by hash (O(1) via the hash index)
+	if existingID, ok := wp.taskHash[hash]; ok {
+		wp.mu.Unlock()
+		return existingID, nil // already queued
 	}
 	id := fmt.Sprintf("tsk_%04x", len(wp.tasks)+1)
 	t := &decryptTask{
@@ -1816,6 +1914,7 @@ func (wp *workerPool) enqueue(filePath string, isUpload bool, dbDir string, hash
 		Username:      extractUsernameFromPath(dbDir),
 	}
 	wp.tasks[id] = t
+	wp.taskHash[hash] = id
 	wp.mu.Unlock()
 
 	select {
@@ -1845,6 +1944,7 @@ func (wp *workerPool) workerLoop() {
 				File:     t.FileName,
 				Progress: 5,
 				State:    "decrypting",
+				Username: t.Username,
 			})
 
 			// Use per-task output dir if set, otherwise pool default
@@ -1878,6 +1978,7 @@ func (wp *workerPool) workerLoop() {
 						File:     t.FileName,
 						Progress: pct,
 						State:    "decrypting",
+						Username: t.Username,
 					})
 				}
 			}
@@ -1890,6 +1991,7 @@ func (wp *workerPool) workerLoop() {
 					Progress: 0,
 					State:    "error",
 					Error:    err.Error(),
+					Username: t.Username,
 				})
 			} else {
 				wp.hub.send(decryptProgress{
@@ -1900,6 +2002,7 @@ func (wp *workerPool) workerLoop() {
 					Output:   result.outputPath,
 					Format:   result.format,
 					Size:     result.sizeBytes,
+					Username: t.Username,
 				})
 				updateDecryptDB(t.DBDir, func(db map[string]decryptEntry) {
 					db[t.Hash] = decryptEntry{
@@ -1917,10 +2020,11 @@ func (wp *workerPool) workerLoop() {
 				}
 			}
 
-			// Task finished: drop it from the queue map so long batches don't
+			// Task finished: drop it from the queue maps so long batches don't
 			// grow memory without bound.
 			wp.mu.Lock()
 			delete(wp.tasks, id)
+			delete(wp.taskHash, t.Hash)
 			wp.mu.Unlock()
 		}
 	}
@@ -2306,6 +2410,7 @@ func (s *server) handleDecrypt(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var ids []string
+	var skipped []string
 	db := loadDecryptDB(outDir)
 	for _, name := range req.Files {
 		name = filepath.Base(name)
@@ -2320,6 +2425,7 @@ func (s *server) handleDecrypt(w http.ResponseWriter, r *http.Request) {
 		}
 		if _, found := db[hash]; found {
 			log.Printf("  skip (already decrypted): %s", name)
+			skipped = append(skipped, name)
 			continue
 		}
 		id, err := s.pool.enqueue(path, false, outDir, hash)
@@ -2331,6 +2437,7 @@ func (s *server) handleDecrypt(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(map[string]interface{}{
 		"task_ids": ids,
 		"count":    len(ids),
+		"skipped":  skipped,
 	})
 }
 
@@ -2357,11 +2464,19 @@ func (s *server) handleEvents(w http.ResponseWriter, r *http.Request) {
 	ch := s.hub.subscribe(username)
 	defer s.hub.unsubscribe(username, ch)
 
+	// Heartbeat: keep the connection alive through NATs/proxies that drop
+	// idle connections (common on phone Wi-Fi networks).
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+
 	ctx := r.Context()
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-ticker.C:
+			fmt.Fprint(w, ": ping\n\n") // SSE comment line, ignored by clients
+			flusher.Flush()
 		case evt, ok := <-ch:
 			if !ok {
 				return
@@ -3034,7 +3149,7 @@ func (s *server) handleLs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Resolve sandbox path
-	reqPath, err := safeJoin(sandboxRoot, strings.TrimPrefix(subPath, "/"))
+	reqPath, err := secureJoin(sandboxRoot, strings.TrimPrefix(subPath, "/"))
 	if err != nil {
 		json.NewEncoder(w).Encode(map[string]interface{}{"error": "invalid path", "items": []interface{}{}})
 		return
@@ -3103,7 +3218,7 @@ func (s *server) handleMkdir(w http.ResponseWriter, r *http.Request) {
 	}
 	sandboxRoot := filepath.Dir(outDir)
 
-	fullPath, err := safeJoin(sandboxRoot, strings.TrimPrefix(req.Path, "/"))
+	fullPath, err := secureJoin(sandboxRoot, strings.TrimPrefix(req.Path, "/"))
 	if err != nil {
 		json.NewEncoder(w).Encode(map[string]string{"error": "invalid path"})
 		return
@@ -3140,7 +3255,7 @@ func (s *server) handleRm(w http.ResponseWriter, r *http.Request) {
 	}
 	sandboxRoot := filepath.Dir(outDir)
 
-	fullPath, err := safeJoin(sandboxRoot, strings.TrimPrefix(req.Path, "/"))
+	fullPath, err := secureJoin(sandboxRoot, strings.TrimPrefix(req.Path, "/"))
 	if err != nil {
 		json.NewEncoder(w).Encode(map[string]string{"error": "invalid path"})
 		return
@@ -3198,12 +3313,12 @@ func (s *server) handleMv(w http.ResponseWriter, r *http.Request) {
 	}
 	sandboxRoot := filepath.Dir(outDir)
 
-	fromPath, err := safeJoin(sandboxRoot, strings.TrimPrefix(req.From, "/"))
+	fromPath, err := secureJoin(sandboxRoot, strings.TrimPrefix(req.From, "/"))
 	if err != nil {
 		json.NewEncoder(w).Encode(map[string]string{"error": "invalid from path"})
 		return
 	}
-	toPath, err := safeJoin(sandboxRoot, strings.TrimPrefix(req.To, "/"))
+	toPath, err := secureJoin(sandboxRoot, strings.TrimPrefix(req.To, "/"))
 	if err != nil {
 		json.NewEncoder(w).Encode(map[string]string{"error": "invalid to path"})
 		return
@@ -3231,7 +3346,7 @@ func (s *server) handleFileDownload(w http.ResponseWriter, r *http.Request) {
 	}
 	sandboxRoot := filepath.Dir(outDir)
 
-	fullPath, err := safeJoin(sandboxRoot, strings.TrimPrefix(filePath, "/"))
+	fullPath, err := secureJoin(sandboxRoot, strings.TrimPrefix(filePath, "/"))
 	if err != nil {
 		http.Error(w, "invalid path", 400)
 		return
@@ -3298,56 +3413,7 @@ func main() {
 	s := newServer(absDir, absOut, *workers, *port, *host, mode, absServerDir)
 	s.pool.start()
 
-	mux := http.NewServeMux()
-
-	// Auth endpoints (mode 1 only, no auth required)
-	if mode == MODE_SERVER {
-		mux.HandleFunc("/api/info", s.handleServerInfo)
-		mux.HandleFunc("/api/register", s.handleRegister)
-		mux.HandleFunc("/api/login", s.handleLogin)
-		mux.HandleFunc("/api/logout", s.handleLogout)
-		mux.HandleFunc("/api/me", s.handleMe)
-	} else {
-		mux.HandleFunc("/api/info", s.handleServerInfo)
-	}
-
-	// Protected API endpoints (auth required in mode 1)
-	mux.HandleFunc("/api/list", s.authRequired(s.handleList))
-	mux.HandleFunc("/api/decrypt", s.authRequired(s.handleDecrypt))
-	mux.HandleFunc("/api/events", s.handleEvents) // SSE, auth handled via resolveDirs
-	mux.HandleFunc("/api/download", s.authRequired(s.handleDownload))
-	mux.HandleFunc("/api/clean", s.authRequired(s.handleClean))
-	mux.HandleFunc("/api/dedup", s.authRequired(s.handleDedup))
-	mux.HandleFunc("/api/upload", s.authRequired(s.handleUpload))
-	mux.HandleFunc("/api/outputs", s.authRequired(s.handleListOutput))
-	mux.HandleFunc("/api/config", s.authRequired(s.handleConfig))
-	mux.HandleFunc("/api/explorer", s.authRequired(s.handleExplorer))
-	mux.HandleFunc("/api/settings", s.authRequired(s.handleSettings))
-	mux.HandleFunc("/api/debug", s.authRequired(s.handleDebug))
-	mux.HandleFunc("/api/resolve", s.authRequired(s.handleResolve))
-
-	// i18n endpoint (no auth required)
-	mux.HandleFunc("/api/lang", s.handleLang)
-
-	// File manager endpoints (auth required)
-	mux.HandleFunc("/api/ls", s.authRequired(s.handleLs))
-	mux.HandleFunc("/api/mkdir", s.authRequired(s.handleMkdir))
-	mux.HandleFunc("/api/rm", s.authRequired(s.handleRm))
-	mux.HandleFunc("/api/mv", s.authRequired(s.handleMv))
-	mux.HandleFunc("/api/file/download", s.authRequired(s.handleFileDownload))
-
-	// Serve the single-page HTML frontend
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/" {
-			http.NotFound(w, r)
-			return
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Write([]byte(htmlContent))
-	})
-
-	// CORS for local development
-	handler := corsMiddleware(mux)
+	handler := buildMux(s)
 
 	addr := fmt.Sprintf("%s:%d", *host, *port)
 	httpSrv := &http.Server{
@@ -3385,6 +3451,61 @@ func main() {
 		log.Printf("shutdown: %v", err)
 	}
 	log.Printf("已退出 / exited")
+}
+
+// buildMux registers every HTTP route on the server. Kept separate from
+// main() so tests can exercise the full API through httptest.
+func buildMux(s *server) http.Handler {
+	mux := http.NewServeMux()
+
+	// Auth endpoints (mode 1 only, no auth required)
+	if s.mode == MODE_SERVER {
+		mux.HandleFunc("/api/info", s.handleServerInfo)
+		mux.HandleFunc("/api/register", s.handleRegister)
+		mux.HandleFunc("/api/login", s.handleLogin)
+		mux.HandleFunc("/api/logout", s.handleLogout)
+		mux.HandleFunc("/api/me", s.handleMe)
+	} else {
+		mux.HandleFunc("/api/info", s.handleServerInfo)
+	}
+
+	// Protected API endpoints (auth required in mode 1)
+	mux.HandleFunc("/api/list", s.authRequired(s.handleList))
+	mux.HandleFunc("/api/decrypt", s.authRequired(s.handleDecrypt))
+	mux.HandleFunc("/api/events", s.authRequired(s.handleEvents))
+	mux.HandleFunc("/api/download", s.authRequired(s.handleDownload))
+	mux.HandleFunc("/api/clean", s.authRequired(s.handleClean))
+	mux.HandleFunc("/api/dedup", s.authRequired(s.handleDedup))
+	mux.HandleFunc("/api/upload", s.authRequired(s.handleUpload))
+	mux.HandleFunc("/api/outputs", s.authRequired(s.handleListOutput))
+	mux.HandleFunc("/api/config", s.authRequired(s.handleConfig))
+	mux.HandleFunc("/api/explorer", s.authRequired(s.handleExplorer))
+	mux.HandleFunc("/api/settings", s.authRequired(s.handleSettings))
+	mux.HandleFunc("/api/debug", s.authRequired(s.handleDebug))
+	mux.HandleFunc("/api/resolve", s.authRequired(s.handleResolve))
+
+	// i18n endpoint (no auth required)
+	mux.HandleFunc("/api/lang", s.handleLang)
+
+	// File manager endpoints (auth required)
+	mux.HandleFunc("/api/ls", s.authRequired(s.handleLs))
+	mux.HandleFunc("/api/mkdir", s.authRequired(s.handleMkdir))
+	mux.HandleFunc("/api/rm", s.authRequired(s.handleRm))
+	mux.HandleFunc("/api/mv", s.authRequired(s.handleMv))
+	mux.HandleFunc("/api/file/download", s.authRequired(s.handleFileDownload))
+
+	// Serve the single-page HTML frontend
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Write([]byte(htmlContent))
+	})
+
+	// CORS for local development
+	return corsMiddleware(mux)
 }
 
 func corsMiddleware(next http.Handler) http.Handler {

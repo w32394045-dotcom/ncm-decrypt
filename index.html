@@ -794,7 +794,7 @@ function loadFileList(path) {
     renderFileList();
     // Also load NCM file list for stats/decrypt
     loadNcmFileList();
-  }).catch(function(){ showToast('Failed to load files'); });
+  }).catch(function(){ showToast(__('load_failed', 'Failed to load files')); });
 }
 
 function renderBreadcrumb(path) {
@@ -917,23 +917,8 @@ function makeBtn(html, title, cb) {
 }
 
 function downloadFile(path) {
-  var url = BASE + '/api/file/download?file=' + encodeURIComponent(path);
-  if (MODE === 1 && AUTH_TOKEN) {
-    // For authenticated downloads, we need to pass the token
-    // Use a temporary link with the token in a cookie or as query param
-    // Simplest: open in new tab with token in URL
-    var a = document.createElement('a');
-    a.href = url + '&token=' + encodeURIComponent(AUTH_TOKEN);
-    a.download = path.split('/').pop();
-    a.click();
-  } else {
-    window.open(url, '_blank');
-  }
-}
-
-// Fix for downloads with auth - add token support on backend
-// The frontend can also use fetch + blob
-function downloadFileFetch(path) {
+  // Fetch as blob: sends the Authorization header (server mode) and avoids
+  // leaking the session token in the URL/history.
   api('/api/file/download?file=' + encodeURIComponent(path))
     .then(function(r) {
       if (!r.ok) throw new Error('Download failed');
@@ -943,10 +928,12 @@ function downloadFileFetch(path) {
       var a = document.createElement('a');
       a.href = URL.createObjectURL(blob);
       a.download = path.split('/').pop();
+      document.body.appendChild(a);
       a.click();
-      URL.revokeObjectURL(a.href);
+      document.body.removeChild(a);
+      setTimeout(function(){ URL.revokeObjectURL(a.href); }, 1000);
     })
-    .catch(function(e) { showToast('Download failed'); });
+    .catch(function() { showToast(__('download_failed', 'Download failed')); });
 }
 
 // ============================================================
@@ -1009,12 +996,12 @@ function toggleNcmSel(name, checked) {
 }
 function selectAll() {
   ncmFiles.forEach(function(f) { ncmSelected.add(f.name); selected.add(f.name); });
-  renderFileList();
+  if (MODE === 0) renderSimpleNcmList(); else renderFileList();
   document.getElementById('btnDecrypt').disabled = selected.size === 0;
 }
 function deselectAll() {
   ncmSelected.clear(); selected.clear();
-  renderFileList();
+  if (MODE === 0) renderSimpleNcmList(); else renderFileList();
   document.getElementById('btnDecrypt').disabled = true;
 }
 
@@ -1025,13 +1012,16 @@ function startDecrypt(){
   var sel = Array.from(selected);
   if (sel.length === 0) return;
   var btn = document.getElementById('btnDecrypt');
-  btn.disabled=true; btn.innerHTML = '&#x23f3; Decrypting...';
+  btn.disabled=true; btn.innerHTML = '&#x23f3; ' + __('decrypting', 'Decrypting...');
   document.getElementById('progressSection').style.display='block';
   var progList = document.getElementById('progressList');
   progList.innerHTML='';
+  progressMap = {};                    // reset per batch
+  progressMap['_done_'] = 0;
+  progressMap['_expected_'] = 0;
   sel.forEach(function(name) {
     var div=document.createElement('div'); div.className='progress-item'; div.id='prog-'+escId(name);
-    div.innerHTML='<div class="progress-header"><span>'+escHtml(name)+'</span><span style="font-size:12px;color:var(--text3)" id="ps-'+escId(name)+'">Waiting</span></div><div class="progress-bar"><div class="progress-fill" id="pb-'+escId(name)+'"></div></div>';
+    div.innerHTML='<div class="progress-header"><span>'+escHtml(name)+'</span><span style="font-size:12px;color:var(--text3)" id="ps-'+escId(name)+'">'+__('status_waiting', 'Waiting')+'</span></div><div class="progress-bar"><div class="progress-fill" id="pb-'+escId(name)+'"></div></div>';
     progList.appendChild(div);
     progressMap[name]=0;
   });
@@ -1041,15 +1031,29 @@ function startDecrypt(){
   eventSource.addEventListener('complete', onSSE);
   eventSource.addEventListener('error', onSSE);
   api('/api/decrypt',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({files:sel})})
-    .then(function(r){return r.json()}).then(function(data){console.log('started:',data);})
-    .catch(function(e){ btn.disabled=false; btn.innerHTML='&#x25b6; Decrypt selected'; showToast('Failed to start decryption'); });
+    .then(function(r){return r.json()}).then(function(data){
+      // The server skips already-decrypted files, so only data.count tasks
+      // will produce events. Track that as the expected total.
+      progressMap['_expected_'] = data.count || 0;
+      if (progressMap['_expected_'] === 0) finishDecrypt(btn);
+    })
+    .catch(function(e){ finishDecrypt(btn); showToast(__('decrypt_start_failed', 'Failed to start decryption')); });
   if(decryptTimer) clearInterval(decryptTimer);
   decryptTimer = setInterval(function(){
-    if(progressMap['_done_']===sel.length){
-      clearInterval(decryptTimer); decryptTimer = null; if(eventSource) eventSource.close();
-      btn.disabled=false; btn.innerHTML='&#x25b6; Decrypt selected'; refreshAll();
+    if(progressMap['_done_'] >= progressMap['_expected_'] && progressMap['_expected_'] > 0){
+      finishDecrypt(btn);
     }
-  },500);
+  },300);
+}
+
+function finishDecrypt(btn){
+  if(decryptTimer){ clearInterval(decryptTimer); decryptTimer = null; }
+  if(eventSource){ eventSource.close(); eventSource = null; }
+  if(btn){
+    btn.disabled=false;
+    btn.innerHTML='&#x25b6; ' + __('decrypt_selected', 'Decrypt selected');
+  }
+  refreshAll();
 }
 
 function onSSE(e){
@@ -1060,9 +1064,9 @@ function onSSE(e){
     if(!bar) return;
     var pct=Math.min(Math.max(data.progress||0,0),100); bar.style.width=pct+'%';
     if(st){
-      if(data.state==='complete'){ st.textContent='&#x2713; Complete'; if(!progressMap['_done_']) progressMap['_done_']=0; progressMap['_done_']++;
+      if(data.state==='complete'){ st.textContent='&#x2713; ' + __('status_completed', 'Completed'); progressMap['_done_']++; progressMap['_done_'] = Math.min(progressMap['_done_'], progressMap['_expected_'] || progressMap['_done_']);
         if(document.getElementById('autoClean').checked) api('/api/clean',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({files:[data.file]})}).catch(function(){}); }
-      else if(data.state==='error'){ st.textContent='&#x2717; '+(data.error||'Error'); if(!progressMap['_done_']) progressMap['_done_']=0; progressMap['_done_']++; }
+      else if(data.state==='error'){ st.textContent='&#x2717; '+(data.error||__('status_error', 'Error')); progressMap['_done_']++; }
       else st.textContent=Math.round(pct)+'%';
     }
   }catch(err){}
@@ -1087,9 +1091,9 @@ function doMkdir() {
   }).then(function(r){ return r.json(); }).then(function(data) {
     if (data.error) { showToast(data.error); return; }
     closeModal('mkdirModal');
-    showToast('Folder created');
+    showToast(__('mkdir_success', 'Folder created'));
     loadFileList();
-  }).catch(function(){ showToast('Failed to create folder'); });
+  }).catch(function(){ showToast(__('mkdir_failed', 'Failed to create folder')); });
 }
 
 var renamePath = '';
@@ -1113,11 +1117,11 @@ function doRename() {
   }).then(function(r){ return r.json(); }).then(function(data) {
     if (data.error) { showToast(data.error); return; }
     closeModal('renameModal');
-    showToast('Renamed successfully');
+    showToast(__('rename_success', 'Renamed successfully'));
     renamePath = '';
     loadFileList();
     refreshAll();
-  }).catch(function(){ showToast('Rename failed'); });
+  }).catch(function(){ showToast(__('rename_failed', 'Rename failed')); });
 }
 
 var deletePath = '', deleteIsDir = false;
@@ -1137,11 +1141,11 @@ function doDelete() {
   }).then(function(r){ return r.json(); }).then(function(data) {
     if (data.error) { showToast(data.error); return; }
     closeModal('deleteModal');
-    showToast('Deleted');
+    showToast(__('delete_success', 'Deleted'));
     deletePath = '';
     loadFileList();
     refreshAll();
-  }).catch(function(){ showToast('Delete failed'); });
+  }).catch(function(){ showToast(__('delete_failed', 'Delete failed')); });
 }
 
 // ============================================================
@@ -1152,7 +1156,7 @@ function pickFiles(){
 }
 document.getElementById('fileInput').addEventListener('change', function(e){
   var files = Array.from(e.target.files).filter(function(f){ return f.name.toLowerCase().indexOf('.ncm')>0; });
-  if(files.length===0){ showToast('Only .ncm files supported'); return; }
+  if(files.length===0){ showToast(__('only_ncm', 'Only .ncm files supported')); return; }
   uploadFiles(files);
   e.target.value = '';
 });
@@ -1160,22 +1164,22 @@ document.addEventListener('dragover', function(e){ e.preventDefault(); });
 document.addEventListener('drop', function(e){
   e.preventDefault();
   var files = Array.from(e.dataTransfer.files).filter(function(f){ return f.name.toLowerCase().indexOf('.ncm')>0; });
-  if(files.length===0){ showToast('Only .ncm files supported'); return; }
+  if(files.length===0){ showToast(__('only_ncm', 'Only .ncm files supported')); return; }
   uploadFiles(files);
 });
 
 function uploadFiles(files){
   var formData = new FormData();
   for(var i=0;i<files.length;i++) formData.append("files", files[i]);
-  showToast("Uploading ("+files.length+" files)...");
+  showToast(__('uploading', 'Uploading...'));
   api("/api/upload",{method:"POST",body:formData})
   .then(function(r){return r.json()}).then(function(data){
     if(data.files&&data.files.length>0){
       for(var i=0;i<data.files.length;i++) selected.add(data.files[i].name);
-      showToast("Added "+data.files.length+" files");
+      showToast(__('upload_success', 'Files added'));
       refreshAll();
-    } else { showToast("Upload failed"); }
-  }).catch(function(){showToast("Upload failed")});
+    } else { showToast(__('upload_failed', 'Upload failed')); }
+  }).catch(function(){showToast(__('upload_failed', 'Upload failed'))});
 }
 function showUploadArea() {
   document.getElementById('fileInput').click();
@@ -1191,7 +1195,7 @@ function loadOutputs(){
     sec.style.display='block';
     var html='';
     files.forEach(function(f) {
-      html+='<div class="output-item"><a href="'+BASE+'/api/download?file='+encodeURIComponent(f.name)+'" download>'+escHtml(f.name)+'</a><div style="display:flex;align-items:center;gap:8px"><span style="color:var(--text3);font-size:13px">'+formatSize(f.size)+'</span><button class="btn-icon" onclick="downloadFile(\'output/'+encodeURIComponent(f.name)+'\')" title="Download">&#x2b07;</button></div></div>';
+      html+='<div class="output-item"><a href="#" onclick="event.preventDefault();downloadFile(\'output/'+encodeURIComponent(f.name)+'\');return false">'+escHtml(f.name)+'</a><div style="display:flex;align-items:center;gap:8px"><span style="color:var(--text3);font-size:13px">'+formatSize(f.size)+'</span><button class="btn-icon" onclick="downloadFile(\'output/'+encodeURIComponent(f.name)+'\')" title="'+__('download', 'Download')+'">&#x2b07;</button></div></div>';
     });
     lst.innerHTML=html;
   }).catch(function(){});
@@ -1219,7 +1223,7 @@ function showToast(msg){
 // ============================================================
 function openDirPicker(target){
   dirPickerTarget = target;
-  document.getElementById('dirModalTitle').textContent = target==='data' ? 'Select data directory' : 'Select output directory';
+  document.getElementById('dirModalTitle').textContent = __('select_dir', 'Select directory');
   document.getElementById('dirModal').classList.add('active');
   loadDirExplorer('');
 }
@@ -1264,8 +1268,8 @@ function confirmDir(){
   else body.output_dir = dirPickerCurrent;
   api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})
   .then(function(r){return r.json()}).then(function(cfg){
-    closeDirPicker(); loadConfig(); loadFileList(); showToast('Directory updated');
-  }).catch(function(){showToast('Settings failed')});
+    closeDirPicker(); loadConfig(); loadFileList(); showToast(__('path_updated', 'Directory updated'));
+  }).catch(function(){showToast(__('settings_failed', 'Settings failed'))});
 }
 
 // Start

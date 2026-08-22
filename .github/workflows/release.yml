@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   build:
-    name: Build ${{ matrix.os }}-${{ matrix.arch }}
+    name: Build ${{ matrix.label }}
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -18,21 +18,33 @@ jobs:
           - os: linux
             arch: amd64
             ext: ''
+            label: linux-amd64
           - os: linux
             arch: arm64
             ext: ''
+            label: linux-arm64
           - os: darwin
             arch: amd64
             ext: ''
+            label: darwin-amd64
           - os: darwin
             arch: arm64
             ext: ''
+            label: darwin-arm64
           - os: windows
             arch: amd64
             ext: .exe
+            label: windows-amd64
           - os: windows
             arch: arm64
             ext: .exe
+            label: windows-arm64
+          # Termux (Android): a static linux/arm64 build runs natively in
+          # Termux's glibc environment (CGO_ENABLED=0, no libc dependency).
+          - os: linux
+            arch: arm64
+            ext: ''
+            label: termux-arm64
 
     steps:
       - uses: actions/checkout@v4
@@ -44,7 +56,7 @@ jobs:
       - name: Build
         run: |
           TAG=${GITHUB_REF_NAME}
-          BINARY="ncm-decrypt-${TAG}-${{ matrix.os }}-${{ matrix.arch }}${{ matrix.ext }}"
+          BINARY="ncm-decrypt-${TAG}-${{ matrix.label }}${{ matrix.ext }}"
           GOOS=${{ matrix.os }} GOARCH=${{ matrix.arch }} CGO_ENABLED=0 \
             go build -ldflags="-s -w" -o "release/${BINARY}" .
           echo "binary=${BINARY}" >> $GITHUB_OUTPUT
@@ -53,7 +65,7 @@ jobs:
       - name: Upload
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.os }}-${{ matrix.arch }}
+          name: ${{ matrix.label }}
           path: release/${{ steps.build.outputs.binary }}
 
   release:
